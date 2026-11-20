@@ -18,5 +18,6 @@ segmentation:
   cache_features: false
 runtime:
   seed: 0
+  batch_size: 16
 output:
   directory: results_hm
