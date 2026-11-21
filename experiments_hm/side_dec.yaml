@@ -1,0 +1,22 @@
+schema_version: 1
+model:
+  name: timm/vit/vit_large_patch16_dinov3sat
+datasets: [flair2]
+input:
+  bands: [red, green, blue, nir, elevation]
+  image_size: null
+  normalization: dataset
+segmentation:
+  head: upernet
+  neck: vit
+  learning_rate: 1e-3
+  epochs: 30
+  batch_size: 16
+  scheduler: cosine
+  cache_features: false
+  side_branch: extra
+runtime:
+  seed: 0
+  batch_size: 16
+output:
+  directory: results_hm
