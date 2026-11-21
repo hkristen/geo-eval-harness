@@ -124,6 +124,7 @@ class SegmentationOutcome(NamedTuple):
     best_epoch: int | None
     best_val_miou: float | None
     weight_decay: float | None = None
+    confusions: torch.Tensor | None = None
 
 
 def _expand_dataset_list(names: str | Sequence[str]) -> list[str]:
@@ -694,6 +695,7 @@ def evaluate_segmentation(  # noqa: PLR0913 -- Public segmentation options.
         )
     actual_batch_size = probe_batch_size if use_cache else int(train_loader.batch_size or 1)
 
+    confusion_matrices = None
     if isinstance(eval_result, tuple):
         metrics, confusion_matrices = eval_result
         metrics["ci_lower"], metrics["ci_upper"] = bootstrap_miou(
@@ -714,6 +716,7 @@ def evaluate_segmentation(  # noqa: PLR0913 -- Public segmentation options.
         best_epoch=solver.best_epoch,
         best_val_miou=solver.best_val_miou,
         weight_decay=weight_decay,
+        confusions=confusion_matrices,
     )
 
 
@@ -729,6 +732,16 @@ def _resolve_output_path(cfg: RunConfig, subdirectory: str = "models") -> str:
     return resolve_output_path(
         cfg.output.directory, cfg.output.file, model_results_path(subdirectory, preset.name)
     )
+
+
+def _save_confusions(cfg: RunConfig, config_hash: str, confusions: torch.Tensor) -> None:
+    """Write the per-image test confusions, in test-loader order, as safetensors keyed by hash."""
+    from safetensors.torch import save_file
+
+    path = Path(cfg.output.directory) / "confusions" / f"{config_hash}.safetensors"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    save_file({"confusions": confusions.to(torch.int64).contiguous()}, str(path))
+    logger.info("Saved per-image test confusions to %s", path)
 
 
 def run_segmentation(
@@ -762,6 +775,8 @@ def run_segmentation(
             weight_decay=outcome.weight_decay,
         )
     metrics = outcome.metrics
+    if outcome.confusions is not None:
+        _save_confusions(cfg, common_meta["config_hash"], outcome.confusions)
 
     segmentation_meta: ResultMetadata = {
         **common_meta,
