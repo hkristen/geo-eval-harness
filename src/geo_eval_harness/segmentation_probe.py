@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import Dataset
 
+from geo_eval_harness.bands import BandSpec
 from geo_eval_harness.config.schema import NECK_HEADS
 from geo_eval_harness.models import anyup
 from geo_eval_harness.models.interface import forward_model_batch
@@ -21,6 +22,7 @@ from geo_eval_harness.models.segmentation_heads import (
     LinearHead,
     NeckedHead,
     PatchLinearHead,
+    SideFusedNeck,
     StandardizedHead,
     SweepPatchLinearHead,
     UNetHead,
@@ -224,6 +226,11 @@ class SegmentationProbe(nn.Module):
         feature_standardize: Z-score each hooked feature channel with statistics fit on the
             training split (:meth:`fit_standardizer`) before the head. Frozen backbones only.
         amp: Run a frozen backbone under CUDA float16 autocast. ``False`` keeps it in float32.
+        side_branch: ``"none"`` (default), ``"extra"`` or ``"rgb"``. The backbone gets the first
+            ``backbone.num_channels`` input channels. ``"extra"`` feeds the remaining channels to a
+            :class:`~geo_eval_harness.models.segmentation_heads.SideFusedNeck`; ``"rgb"`` feeds it
+            the backbone channels, the capacity control. Needs a neck.
+        side_bands: Band specs of the side input, whose statistics normalise it.
     """
 
     def __init__(  # noqa: PLR0913 -- Public constructor options.
@@ -243,9 +250,12 @@ class SegmentationProbe(nn.Module):
         sweep_heads: int = 0,
         feature_standardize: bool = False,
         amp: bool = True,
+        side_branch: str = "none",
+        side_bands: list[BandSpec] | None = None,
     ) -> None:
         super().__init__()
         self.amp = amp
+        self.side_branch = side_branch
         if temporal_pool not in ("mean", "max"):
             raise ValueError(f"temporal_pool must be 'mean' or 'max', got {temporal_pool!r}")
         self.temporal_pool = temporal_pool
@@ -306,6 +316,8 @@ class SegmentationProbe(nn.Module):
         if sweep_heads and head_type != "patch_linear":
             raise ValueError(f"sweep_heads requires the patch_linear head, got {head_type!r}.")
         self._attach_neck(neck, head_type, neck_norm)
+        self._side_neck: SideFusedNeck | None = None
+        self._attach_side_branch(side_branch, side_bands)
         self._attach_head_dropout(head_dropout, head_type)
         self._anyup = None
         self._attach_upsampler(upsampler, head_type)
@@ -430,6 +442,34 @@ class SegmentationProbe(nn.Module):
     def _upernet_decoder(self) -> nn.Module:
         upernet = self.head.head if isinstance(self.head, NeckedHead) else self.head
         return cast(nn.Module, upernet.decoder)
+
+    def _attach_side_branch(self, side_branch: str, side_bands: list[BandSpec] | None) -> None:
+        """Wrap the neck with a side CNN over the input channels the backbone does not see."""
+        if side_branch == "none":
+            return
+        if side_branch not in ("extra", "rgb"):
+            raise ValueError(f"Unknown side_branch: {side_branch!r}. Choose from: none, extra, rgb")
+        if not isinstance(self.head, NeckedHead):
+            raise ValueError("side_branch needs a neck.")  # noqa: TRY004 - configuration error
+        if not side_bands:
+            raise ValueError("side_branch needs the band specs of the side input.")
+        self._side_neck = SideFusedNeck(
+            self.head.neck,
+            self.channels_list[0],
+            [band.mean for band in side_bands],
+            [band.std for band in side_bands],
+        ).to(self._backbone_device())
+        self.head.neck = self._side_neck
+
+    def _split_side_input(self, x: torch.Tensor) -> torch.Tensor:
+        """Hand the side input to the side branch and return the backbone input."""
+        if self._side_neck is None:
+            return x
+        if x.ndim == 5:
+            raise ValueError("side_branch does not support time series inputs.")
+        n = int(getattr(self.backbone, "num_channels", 3))
+        self._side_neck.side_input = x[:, n:] if self.side_branch == "extra" else x[:, :n]
+        return x[:, :n]
 
     def _attach_head_dropout(self, head_dropout: float, head_type: str) -> None:
         """Put channel dropout before the UPerNet classifier when requested."""
@@ -700,6 +740,7 @@ class SegmentationProbe(nn.Module):
         """
         input_h, input_w = x.shape[-2:]
         self._validate_temporal_input(x)
+        x = self._split_side_input(x)
         steps = 0
         if x.ndim == 5:
             batch, steps = x.shape[0], x.shape[1]

@@ -464,7 +464,7 @@ def test_runner_test_metrics_and_bootstrap_use_selected_epoch(
     monkeypatch.setattr(solver, "_evaluate", controlled_validation)
     monkeypatch.setattr(
         "geo_eval_harness.segmentation_task.build_seg_probe_and_solver",
-        lambda *_args: (probe, solver),
+        lambda *_args, **_kwargs: (probe, solver),
     )
     with mock.patch("geo_eval_harness.main.bootstrap_miou", wraps=bootstrap_miou) as bootstrap:
         metrics, *_ = evaluate_segmentation(probe.backbone, LoaderSplits(train, test, test), cfg, 2)

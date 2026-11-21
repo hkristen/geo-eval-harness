@@ -115,6 +115,8 @@ def _unset_segmentation_fields(segmentation: SegmentationConfig) -> set[str]:
         segmentation_exclude.add("neck_norm")
     if segmentation.upsampler == "none":
         segmentation_exclude.add("upsampler")
+    if segmentation.side_branch == "none":
+        segmentation_exclude.add("side_branch")
     if segmentation.amp == "fp16":
         segmentation_exclude.add("amp")
     segmentation_exclude.update(

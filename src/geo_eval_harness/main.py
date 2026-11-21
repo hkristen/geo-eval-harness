@@ -12,6 +12,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 from tqdm.auto import tqdm
 
+from geo_eval_harness.bands import BandSpec
 from geo_eval_harness.calibration import (
     apply_temperature,
     compute_calibration_metrics,
@@ -614,13 +615,14 @@ def evaluate_profile(
     return rows
 
 
-def evaluate_segmentation(
+def evaluate_segmentation(  # noqa: PLR0913 -- Public segmentation options.
     model: torch.nn.Module,
     loaders: LoaderSplits,
     cfg: RunConfig,
     num_classes: int,
     *,
     on_epoch: "Callable[[EpochRecord], None] | None" = None,
+    side_bands: list[BandSpec] | None = None,
 ) -> SegmentationOutcome:
     """Train a segmentation head, optionally with LoRA backbone adapters, and evaluate test mIoU.
 
@@ -632,6 +634,7 @@ def evaluate_segmentation(
         cfg: Resolved run configuration.
         num_classes: Number of segmentation classes.
         on_epoch: Called with each epoch's record before epoch selection.
+        side_bands: Band specs of the side-branch input when ``segmentation.side_branch`` is set.
 
     Returns:
         Test metrics with the feature dimension, learning rate, batch size, and selected epoch.
@@ -651,7 +654,9 @@ def evaluate_segmentation(
     use_cache = seg_cfg.uses_feature_cache
     cache_dtype = {"float16": torch.float16, "float32": torch.float32}[seg_cfg.cache_dtype]
 
-    probe, solver = build_seg_probe_and_solver(model, num_classes, seg_cfg, device)
+    probe, solver = build_seg_probe_and_solver(
+        model, num_classes, seg_cfg, device, side_bands=side_bands
+    )
     collect_confusions = cfg.classification.bootstrap_samples > 0
     if use_cache:
         logger.info("Caching backbone features for train and val splits...")
@@ -731,6 +736,7 @@ def run_segmentation(
     model: BenchModel,
     loaders: LoaderSplits,
     common_meta: ResultMetadata,
+    side_bands: list[BandSpec] | None = None,
 ) -> Iterator[list[dict]]:
     """Yield the completed segmentation probe measurement."""
     train_loader, val_loader, test_loader = loaders.train, loaders.val, loaders.test
@@ -741,7 +747,12 @@ def run_segmentation(
     assert isinstance(test_loader.dataset, Sized)
     writer = _epoch_metrics_writer(cfg, common_meta)
     outcome = evaluate_segmentation(
-        model, loaders, cfg, num_classes, on_epoch=None if writer is None else writer.epoch
+        model,
+        loaders,
+        cfg,
+        num_classes,
+        on_epoch=None if writer is None else writer.epoch,
+        side_bands=side_bands,
     )
     if writer is not None:
         writer.selected(
@@ -902,6 +913,29 @@ def run_classification(  # noqa: PLR0913 - keep the CLI failure policy explicit
         yield [], [], profile_rows
 
 
+def split_side_bands(cfg: RunConfig, bench: BenchDataset) -> tuple[list[BandSpec], list[BandSpec]]:
+    """Return the backbone and side-branch band specs of the selected bands.
+
+    With ``segmentation.side_branch`` set, the backbone takes the dataset's RGB bands, which must
+    lead the selection. ``"extra"`` routes the bands after them to the side branch, ``"rgb"`` routes
+    a copy of the RGB bands.
+    """
+    bands = bench.resolve_band_specs(cfg.input.bands)
+    mode = cfg.segmentation.side_branch
+    if bench.task != "segmentation" or mode == "none":
+        return bands, []
+    rgb = list(bench.rgb_bands)
+    if [band.name for band in bands[: len(rgb)]] != rgb:
+        raise ValueError(f"side_branch needs the selected bands to start with {rgb}.")
+    backbone = bands[: len(rgb)]
+    side = bands[len(rgb) :] if mode == "extra" else backbone
+    if mode == "extra" and not side:
+        raise ValueError("side_branch 'extra' needs bands beyond RGB.")
+    if mode == "rgb" and len(bands) != len(rgb):
+        raise ValueError("side_branch 'rgb' takes the RGB bands only.")
+    return backbone, side
+
+
 def instantiate_dataset_model(
     cfg: RunConfig,
     model_cfg: ModelPreset,
@@ -923,7 +957,7 @@ def instantiate_dataset_model(
         )
 
     instantiate_kwargs: dict = {
-        "bands": bands_list,
+        "bands": split_side_bands(cfg, bench)[0],
         "normalization": normalization,
     }
     if model_cfg.kwargs.get("mode") == "empirical":
@@ -1061,7 +1095,8 @@ def run_dataset(
     loaders = LoaderSplits(train_loader, val_loader, test_loader)
     if ds_cls.task == "segmentation":
         loaders = _cache_segmentation_loaders(cfg, ds_name, loaders)
-        for rows in run_segmentation(cfg, model, loaders, common_meta):
+        side_bands = split_side_bands(cfg, bench)[1]
+        for rows in run_segmentation(cfg, model, loaders, common_meta, side_bands):
             yield rows, [], []
         return
     for rows, id_rows, profile_rows in run_classification(

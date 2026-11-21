@@ -756,6 +756,72 @@ class ViTNeck(nn.Module):
         return list(reversed(self.fpn(normed[::-1])))
 
 
+def _side_block(cin: int, cout: int) -> nn.Sequential:
+    return nn.Sequential(
+        nn.Conv2d(cin, cout, 3, 2, 1, bias=False),
+        nn.BatchNorm2d(cout),
+        nn.ReLU(inplace=True),
+        nn.Conv2d(cout, cout, 3, 1, 1, bias=False),
+        nn.BatchNorm2d(cout),
+        nn.ReLU(inplace=True),
+    )
+
+
+class SideFusedNeck(nn.Module):
+    """Add a CNN branch over extra input channels to the pyramid of a neck, ControlNet style.
+
+    The side input is z-scored with the given band statistics, then a CNN reduces it to strides 4,
+    8, 16, and 32. Zero-initialised 1x1 convs project each stage to the pyramid width and add it to
+    the matching neck level, resized bilinearly when the side input and the backbone input differ
+    in size. At initialisation the output equals the neck output. The backbone never sees the side
+    input. Set :attr:`side_input` before each call.
+
+    Args:
+        neck: Module returning four coarse-to-fine maps with ``channels`` channels each.
+        channels: Channel count of every pyramid level.
+        mean: Per-channel mean of the raw side input.
+        std: Per-channel standard deviation of the raw side input.
+        widths: Channel widths of the stem (stride 2) and the four stages.
+    """
+
+    def __init__(
+        self,
+        neck: nn.Module,
+        channels: int,
+        mean: list[float],
+        std: list[float],
+        widths: tuple[int, ...] = (32, 64, 128, 256, 256),
+    ) -> None:
+        super().__init__()
+        self.neck = neck
+        self.register_buffer("mean", torch.tensor(mean).view(1, -1, 1, 1))
+        self.register_buffer("std", torch.tensor(std).view(1, -1, 1, 1))
+        self.stem = _side_block(len(mean), widths[0])
+        self.stages = nn.ModuleList(
+            _side_block(cin, cout) for cin, cout in itertools.pairwise(widths)
+        )
+        self.proj = nn.ModuleList(nn.Conv2d(w, channels, 1) for w in widths[1:])
+        for proj in self.proj:
+            nn.init.zeros_(proj.weight)
+            nn.init.zeros_(proj.bias)
+        self.side_input: torch.Tensor | None = None
+
+    def forward(self, features: list[torch.Tensor]) -> list[torch.Tensor]:
+        """Return the neck pyramid plus the projected side features, coarse-to-fine."""
+        if self.side_input is None:
+            raise RuntimeError("SideFusedNeck needs side_input set before the forward pass.")
+        pyramid = self.neck(features)
+        x = self.stem((self.side_input - self.mean) / self.std)
+        side = []
+        for stage, proj in zip(self.stages, self.proj, strict=True):
+            x = stage(x)
+            side.append(proj(x))
+        return [
+            level + _resize_bilinear(s, level.shape[-2:])
+            for level, s in zip(pyramid, reversed(side), strict=True)
+        ]
+
+
 class NeckedHead(nn.Module):
     """Apply a neck to the feature maps before a decoder head.
 

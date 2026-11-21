@@ -18,6 +18,7 @@ from torchmetrics.classification import (
 )
 from tqdm.auto import tqdm
 
+from .bands import BandSpec
 from .boundary_iou import MulticlassBoundaryIoU
 from .config.schema import Adaptation, SegmentationConfig
 from .segmentation_checkpointing import enable_gradient_checkpointing
@@ -1010,12 +1011,14 @@ def build_seg_probe_and_solver(
     num_classes: int,
     config: SegmentationConfig,
     device: torch.device,
+    side_bands: list[BandSpec] | None = None,
 ) -> tuple[SegmentationProbe, SegmentationSolver]:
     """Build the probe and solver from validated segmentation settings.
 
     The backbone is frozen unless ``config.lora_rank`` adds LoRA adapters or
     ``config.full_finetune`` trains every backbone weight, both at
-    ``config.backbone_learning_rate``.
+    ``config.backbone_learning_rate``. ``side_bands`` describes the side-branch input when
+    ``config.side_branch`` is set.
     """
     layer_names = config.layers
     if not layer_names:
@@ -1063,6 +1066,8 @@ def build_seg_probe_and_solver(
         sweep_heads=len(config.sweep_grid),
         feature_standardize=config.feature_standardize,
         amp=config.amp == "fp16",
+        side_branch=config.side_branch,
+        side_bands=side_bands,
     )
     if config.sweep_grid:
         sweep_solver = SweepSegmentationSolver(

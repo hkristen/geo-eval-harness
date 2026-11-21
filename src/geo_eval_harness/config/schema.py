@@ -301,6 +301,7 @@ class SegmentationConfig(StrictModel):
     lora_last_blocks: StrictInt | None = Field(default=None, gt=0)
     backbone_learning_rate: StrictFloat | None = Field(default=None, gt=0)
     full_finetune: StrictBool = False
+    side_branch: Literal["none", "extra", "rgb"] = "none"
     feature_standardize: StrictBool = False
     gradient_checkpointing: StrictBool = False
     sweep_learning_rates: list[Annotated[StrictFloat, Field(gt=0)]] = Field(default_factory=list)
@@ -390,6 +391,12 @@ class SegmentationConfig(StrictModel):
             raise ValueError(f"upsampler 'anyup' requires head 'upernet', got {self.head!r}")
         if self.upsampler == "anyup" and self.cache_features:
             raise ValueError("upsampler 'anyup' needs input images; set cache_features: false")
+        if self.side_branch != "none" and (
+            self.neck == "none" or self.cache_features or self.feature_standardize
+        ):
+            raise ValueError(
+                "side_branch needs a neck, cache_features: false, and no feature_standardize"
+            )
         return self
 
     @property
@@ -404,6 +411,8 @@ class SegmentationConfig(StrictModel):
         probe = "-std" if self.feature_standardize else ""
         if self.sweep_grid:
             probe += f"-sweep{len(self.sweep_grid)}"
+        if self.side_branch != "none":
+            probe += "-side"
         return f"seg-{self.head}{probe}"
 
 
