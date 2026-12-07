@@ -5,6 +5,7 @@ model:
     modality: null
     modality_map: {aerial: aerialflair, elevation: dem}
     height_scale: 0.02
+    wavelengths: {aerialflair: [0.665, 0.56, 0.49, 0.81]}
     input_res: 0.2
     patch_px: 64
     subpatch: {aerialflair: 8, dem: 8}
@@ -17,7 +18,7 @@ segmentation:
   head: upernet
   neck: vit
   learning_rate: 1e-3
-  epochs: 20
+  epochs: 30
   batch_size: 16
   scheduler: cosine
   cache_features: false
