@@ -19,7 +19,7 @@ segmentation:
   epochs: 30
   batch_size: 16
   scheduler: cosine
-  cache_features: false
+  cache_features: true
 runtime:
   seed: 0
   batch_size: 16
