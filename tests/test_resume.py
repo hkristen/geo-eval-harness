@@ -193,6 +193,16 @@ def test_neck_changes_the_hash_only_when_enabled() -> None:
     assert _seg_hash(upernet(neck="vit", neck_norm="none")) != _seg_hash(upernet(neck="vit"))
 
 
+def test_band_shuffle_changes_the_hash_only_when_a_band_is_named() -> None:
+    def shuffled(**input_fields: object) -> RunConfig:
+        return _cfg(input={"bands": ["red", "green", "blue", "nir", "elevation"], **input_fields})
+
+    assert _seg_hash(shuffled(shuffle_seed=7)) == _seg_hash(shuffled())
+    assert _seg_hash(shuffled(shuffle_band="elevation")) != _seg_hash(shuffled())
+    shuffled_seed_1 = shuffled(shuffle_band="elevation", shuffle_seed=1)
+    assert _seg_hash(shuffled_seed_1) != _seg_hash(shuffled(shuffle_band="elevation"))
+
+
 def test_unet_head_has_its_own_hash() -> None:
     def seg(head: str, **segmentation: object) -> RunConfig:
         return _cfg(segmentation={"head": head, **segmentation})

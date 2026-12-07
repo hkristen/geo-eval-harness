@@ -1100,6 +1100,8 @@ def run_dataset(
         interpolation=cfg.input.interpolation,
         bands=cfg.input.bands,
         time_steps=cfg.input.time_steps,
+        shuffle_band=cfg.input.shuffle_band,
+        shuffle_seed=cfg.input.shuffle_seed,
     )
 
     bench = ds_cls()

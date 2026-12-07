@@ -238,6 +238,8 @@ def get_datasets(  # noqa: PLR0913 - public dataset loading options.
     interpolation: str = "bilinear",
     bands: "str | Iterable[str] | None" = "rgb",
     time_steps: int | None = None,
+    shuffle_band: str | None = None,
+    shuffle_seed: int = 0,
 ) -> tuple:
     """Load benchmark dataset splits and dataloaders.
 
@@ -260,6 +262,10 @@ def get_datasets(  # noqa: PLR0913 - public dataset loading options.
         time_steps: Number of acquisition dates per sample.  Only accepted by
             multi-temporal wrappers (PASTIS, PLANTEUR); ``None`` keeps each dataset's
             own default.
+        shuffle_band: Name of a selected band to replace, in every split, by that band of
+            another sample of the same split (a seeded derangement); ``None`` leaves the data
+            unchanged.
+        shuffle_seed: Seed of the derangement.
 
     Returns:
         Either ``(train_dataset, train_loader, test_loader)`` or, when
@@ -268,7 +274,8 @@ def get_datasets(  # noqa: PLR0913 - public dataset loading options.
 
     Raises:
         KeyError: If ``dataset_name`` is not registered.
-        ValueError: If the dataset does not support the requested partition.
+        ValueError: If the dataset does not support the requested partition or ``shuffle_band``
+            is not a selected band.
         FileNotFoundError: If a required dataset file is missing.
     """
     from torchgeo.datasets import DatasetNotFoundError
@@ -310,6 +317,22 @@ def get_datasets(  # noqa: PLR0913 - public dataset loading options.
         raise MissingDatasetError(
             f"Required files for {dataset_name!r} are missing. Run `{download_command(dataset_name)}`."
         ) from error
+
+    if shuffle_band is not None:
+        from .derangement import BandDerangedDataset
+
+        names = [
+            spec.name
+            for spec in cls.resolve_band_specs(bands_tuple if bands_tuple is not None else "all")
+        ]
+        if shuffle_band not in names:
+            raise ValueError(
+                f"shuffle_band {shuffle_band!r} is not among the selected bands {names}."
+            )
+        channel = names.index(shuffle_band)
+        train_ds, val_ds, test_ds = (
+            BandDerangedDataset(ds, channel, shuffle_seed) for ds in (train_ds, val_ds, test_ds)
+        )
 
     train_loader = _make_loader(
         train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers

@@ -182,6 +182,8 @@ class InputConfig(StrictModel):
     image_size: StrictInt | None = Field(default=224, gt=0)
     interpolation: Literal["area", "bilinear", "bicubic", "nearest"] = "bilinear"
     normalization: Literal["dataset", "model", "minmax", "minmax_zscore", "none"] = "dataset"
+    shuffle_band: StrictStr | None = None
+    shuffle_seed: StrictInt = 0
 
     @field_validator("partition")
     @classmethod

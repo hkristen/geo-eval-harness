@@ -41,6 +41,8 @@ _LORA_FIELDS = {
     "backbone_learning_rate",
 }
 
+_SHUFFLE_FIELDS = {"shuffle_band", "shuffle_seed"}
+
 _UNHASHED_ADAPTATION_FIELDS = {
     Adaptation.FROZEN: _LORA_FIELDS | {"full_finetune"},
     Adaptation.LORA: {"full_finetune"},
@@ -78,7 +80,9 @@ def resume_config_hash(config: RunConfig, model_cfg: ModelPreset, *, task: str) 
             "target": _canonical_key_cell(model_cfg.target),
             "kwargs": model_cfg.kwargs,
         },
-        "input": config.input.model_dump(mode="json"),
+        "input": config.input.model_dump(
+            mode="json", exclude=set() if config.input.shuffle_band else _SHUFFLE_FIELDS
+        ),
         "classification": config.classification.model_dump(
             mode="json", exclude=classification_exclude
         ),
