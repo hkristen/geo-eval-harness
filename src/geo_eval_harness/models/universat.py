@@ -65,6 +65,7 @@ _MODALITY_INPUT_RES: dict[str, float] = {
     "naip": 1.25,
     "aerial": 0.2,
     "aerialflair": 0.2,
+    "dem": 0.2,
     "spot": 1.0,
     "l8": 10.0,
     "l8forestnet": 10.0,
@@ -78,6 +79,7 @@ _MODALITY_SUBPATCH: dict[str, int] = {
     "naip": 10,
     "aerial": 10,
     "aerialflair": 8,
+    "dem": 10,
     "spot": 10,
     "l8": 1,
     "l8forestnet": 1,
@@ -87,6 +89,8 @@ _MODALITY_SUBPATCH: dict[str, int] = {
 }
 # Modalities whose channels are named by polarisation codes rather than wavelengths.
 _SAR_MODALITIES = frozenset({"s1", "alos"})
+# Modalities whose channels are named by height codes rather than wavelengths.
+_HEIGHT_MODALITIES = frozenset({"dem"})
 
 
 def _patch_pixels(patch_size: float, input_res: float) -> int:
@@ -240,6 +244,19 @@ def _install_block_checkpointing(encoder: object) -> int:
 _SAR_CODES = ("VV", "VH", "Ratio_VV_VH", "HH", "HV", "Ratio_HH_HV")
 
 
+_HEIGHT_CODES = ("nDEM", "DSM")
+_HEIGHT_BAND_CODES = {"elevation": "nDEM", "ndem": "nDEM", "dsm": "DSM"}
+
+
+def _height_code(name: str) -> str:
+    code = _HEIGHT_BAND_CODES.get(name.lower())
+    if code is None:
+        raise ValueError(
+            f"Cannot map height band {name!r} to a UniverSat height code {list(_HEIGHT_CODES)}."
+        )
+    return code
+
+
 def _sar_code(name: str) -> str:
     n = name.lower()
     if "hh_hv" in n or "hv_hh" in n or ("ratio" in n and ("hh" in n or "hv" in n)):
@@ -252,38 +269,59 @@ def _sar_code(name: str) -> str:
     raise ValueError(f"Cannot map SAR band {name!r} to a UniverSat SAR code {list(_SAR_CODES)}.")
 
 
+def _resolve_modality(
+    sensor: str, modality: str | None, modality_map: dict[str, str] | None, *, single_sensor: bool
+) -> str:
+    """Pick a sensor's UniverSat modality: ``modality_map``, then ``modality``, then the table."""
+    if modality_map and sensor in modality_map:
+        return modality_map[sensor]
+    if modality and not single_sensor:
+        raise ValueError(
+            f"UniverSat modality={modality!r} cannot apply to several sensors; "
+            f"add sensor {sensor!r} to modality_map."
+        )
+    mod = modality or _SENSOR_TO_MODALITY.get(sensor)
+    if mod is None:
+        raise ValueError(
+            f"No UniverSat modality mapping for sensor {sensor!r}. "
+            f"Pass `modality=` or `modality_map=` explicitly. Known: {sorted(_SENSOR_TO_MODALITY)}."
+        )
+    return mod
+
+
 def _build_sensor_groups(
     bands: list[BandSpec],
     modality: str | None = None,
     input_res: float | None = None,
-    wavelengths: list[float | str] | None = None,
+    wavelengths: list[float | str] | dict[str, list[float | str]] | None = None,
+    modality_map: dict[str, str] | None = None,
 ) -> list[dict]:
     """Group channels by sensor and resolve each group's UniverSat modality.
 
     Returns one dict per sensor (first-seen order) with keys ``modality``,
-    ``indices`` (channel positions in ``bands``), ``wavelengths`` (floats, or
-    SAR polarisation codes), ``input_res``, and ``subpatch``. ``modality`` and
-    ``wavelengths`` overrides need a single-sensor input. ``input_res`` applies to every
+    ``indices`` (channel positions in ``bands``), ``wavelengths`` (floats, SAR polarisation
+    codes, or height codes), ``input_res``, and ``subpatch``. A sensor's modality comes from
+    ``modality_map`` (sensor -> modality), else ``modality`` (single-sensor input only), else
+    the sensor table. A ``wavelengths`` list needs a single-sensor input; a
+    ``{modality: list}`` mapping overrides individual groups. ``input_res`` applies to every
     sensor: all channels share the resized pixel grid, so they share one GSD.
     """
     sensor_to_indices = group_by_sensor(bands)
     order = list(sensor_to_indices)
     single_sensor = len(order) == 1
-    if wavelengths is not None and (not single_sensor or len(wavelengths) != len(bands)):
+    unknown_sensors = set(modality_map or {}) - set(order)
+    if unknown_sensors:
+        raise ValueError(f"modality_map names sensors not in the input: {sorted(unknown_sensors)}")
+    if isinstance(wavelengths, list) and not single_sensor:
         raise ValueError(
-            f"UniverSat wavelengths override needs a single-sensor input with one entry per "
-            f"channel; got {len(wavelengths)} entries for {len(bands)} channels from {order}."
+            "UniverSat wavelengths override needs a single-sensor input with one entry per "
+            f"channel; pass a {{modality: list}} mapping for {order}."
         )
 
     groups: list[dict] = []
     seen: set[str] = set()
     for sensor in order:
-        mod = modality if (modality and single_sensor) else _SENSOR_TO_MODALITY.get(sensor)
-        if mod is None:
-            raise ValueError(
-                f"No UniverSat modality mapping for sensor {sensor!r}. "
-                f"Pass `modality=` explicitly. Known: {sorted(_SENSOR_TO_MODALITY)}."
-            )
+        mod = _resolve_modality(sensor, modality, modality_map, single_sensor=single_sensor)
         if mod in seen:
             raise ValueError(
                 f"Two sensors map to the same UniverSat modality {mod!r}; "
@@ -292,30 +330,42 @@ def _build_sensor_groups(
         seen.add(mod)
         indices = sensor_to_indices[sensor]
         group_bands = [bands[i] for i in indices]
+        override = wavelengths.get(mod) if isinstance(wavelengths, dict) else wavelengths
+        if override is not None and len(override) != len(group_bands):
+            raise ValueError(
+                f"UniverSat wavelengths override needs one entry per channel; got "
+                f"{len(override)} entries for {len(group_bands)} channels of {mod!r}."
+            )
         res = input_res if input_res is not None else _MODALITY_INPUT_RES[mod]
         groups.append(
             {
                 "modality": mod,
                 "indices": indices,
-                "wavelengths": _group_wavelengths(group_bands, mod, wavelengths),
+                "wavelengths": _group_wavelengths(group_bands, mod, override),
                 "input_res": res,
                 "subpatch": _MODALITY_SUBPATCH.get(mod, 1),
             }
         )
+    unused = set(wavelengths if isinstance(wavelengths, dict) else {}) - seen
+    if unused:
+        raise ValueError(f"wavelengths given for modalities not in the input: {sorted(unused)}")
     return groups
 
 
 def _group_wavelengths(
     bands: list[BandSpec], modality: str, override: list[float | str] | None
 ) -> list[float | str]:
-    """Return one wavelength (µm) or SAR code per band of a sensor group."""
+    """Return one wavelength (µm), SAR code, or height code per band of a sensor group."""
     if override is not None:
-        unknown = [w for w in override if isinstance(w, str) and w not in _SAR_CODES]
+        codes = (*_SAR_CODES, *_HEIGHT_CODES)
+        unknown = [w for w in override if isinstance(w, str) and w not in codes]
         if unknown:
-            raise ValueError(f"Unknown UniverSat channel codes {unknown}; use {_SAR_CODES}.")
+            raise ValueError(f"Unknown UniverSat channel codes {unknown}; use {codes}.")
         return list(override)
     if modality in _SAR_MODALITIES:
         return [_sar_code(b.name) for b in bands]
+    if modality in _HEIGHT_MODALITIES:
+        return [_height_code(b.name) for b in bands]
     # Bands without wavelength_um fall back to the Sentinel-2 centre of their canonical
     # name (red/green/blue/nir/...), as DOFA and Panopticon do.
     band_wavelengths = [
@@ -363,8 +413,11 @@ class UniverSatBenchModel(BenchModel):
 
     Args:
         bands: Ordered ``BandSpec`` list describing the input channels.
-        modality: Force the UniverSat modality (single-sensor inputs only);
-            ``None`` (default) maps from ``BandSpec.sensor``.
+        modality: Force the UniverSat modality (single-sensor inputs only; several sensors
+            need ``modality_map``); ``None`` (default) maps from ``BandSpec.sensor``.
+        modality_map: ``{sensor: modality}`` for multi-sensor inputs, e.g.
+            ``{aerial: aerialflair, elevation: dem}``. It takes precedence over ``modality``
+            and the sensor table.
         patch_size: Patch size in metres passed to ``encode`` (default 10, i.e.
             one token per Sentinel-2 pixel -- matches UniverSat's own
             ``scale_base=1`` GeoBench recipe for its one 10 m-GSD S2 dataset,
@@ -381,10 +434,16 @@ class UniverSatBenchModel(BenchModel):
         input_res: Physical resolution (m/px) of the pixels the model sees, for every sensor
             (all channels share the resized pixel grid); ``None`` uses the registry value per
             modality.
-        wavelengths: Override the per-channel spectral identity, single-sensor only: one
-            centre wavelength (µm) or SAR polarisation code (``VV``, ``VH``, ``HH``, ``HV``,
-            ``Ratio_VV_VH``, ``Ratio_HH_HV``) per input channel. ``None`` derives them from
-            the band specs (wavelengths, or codes from SAR band names).
+        wavelengths: Override the per-channel spectral identity: one centre wavelength (µm),
+            SAR polarisation code (``VV``, ``VH``, ``HH``, ``HV``, ``Ratio_VV_VH``,
+            ``Ratio_HH_HV``) or height code (``nDEM``, ``DSM``) per input channel. A list
+            needs a single-sensor input; a ``{modality: list}`` mapping overrides single
+            groups. ``None`` derives them from the band specs (wavelengths, or codes from
+            SAR and height band names).
+        height_scale: Factor applied to the raw values of height-code channels in place of
+            the configured normalisation (``nDEM`` in UniverSat is metres / 10, so 0.02 for
+            FLAIR 2's 0.2 m steps). Required when a height channel is selected, rejected
+            otherwise; other channels keep the configured normalisation.
         subpatch: Sub-patch factor (pixels per sub-patch side) for every sensor, or a
             ``{modality: factor}`` mapping. It must divide each patch. ``None`` (default)
             uses the registry factor when it divides the patch, else the largest divisor
@@ -415,10 +474,12 @@ class UniverSatBenchModel(BenchModel):
         bands: list[BandSpec],
         *,
         modality: str | None = None,
+        modality_map: dict[str, str] | None = None,
         patch_size: float = 10.0,
         output_grid: int | None = None,
         input_res: float | None = None,
-        wavelengths: list[float | str] | None = None,
+        wavelengths: list[float | str] | dict[str, list[float | str]] | None = None,
+        height_scale: float | None = None,
         patch_px: int | None = None,
         subpatch: int | dict[str, int] | None = None,
         output_px: int | None = None,
@@ -434,8 +495,25 @@ class UniverSatBenchModel(BenchModel):
         super().__init__(bands=bands, normalization=normalization, **_kwargs)
 
         self._groups = _build_sensor_groups(
-            self.bands, modality=modality, input_res=input_res, wavelengths=wavelengths
+            self.bands,
+            modality=modality,
+            input_res=input_res,
+            wavelengths=wavelengths,
+            modality_map=modality_map,
         )
+        self._height_channels = [
+            i
+            for g in self._groups
+            for i, code in zip(g["indices"], g["wavelengths"], strict=True)
+            if code in _HEIGHT_CODES
+        ]
+        if bool(self._height_channels) != (height_scale is not None):
+            raise ValueError(
+                "UniverSat height_scale is required with height channels and rejected without "
+                f"them; got height_scale={height_scale} for {len(self._height_channels)} "
+                "height channels."
+            )
+        self.height_scale = height_scale
 
         self.patch_px = patch_px
         self.patch_size = patch_px * self._groups[0]["input_res"] if patch_px else patch_size
@@ -492,6 +570,15 @@ class UniverSatBenchModel(BenchModel):
             {g["modality"]: g["subpatch"] for g in self._groups},
         )
         self._warned_remainder = False
+
+    def normalize_inputs(self, images: torch.Tensor) -> torch.Tensor:
+        """Normalise as configured, but scale height channels by ``height_scale`` alone."""
+        normalized = super().normalize_inputs(images)
+        if self.height_scale is None:
+            return normalized
+        normalized = normalized.clone()
+        normalized[:, self._height_channels] = images[:, self._height_channels] * self.height_scale
+        return normalized
 
     def _forward_patch_features(self, images: torch.Tensor) -> torch.Tensor:
         """Embed ``(B, C, H, W)`` into ``(B, 768)`` mean-pooled tile features."""

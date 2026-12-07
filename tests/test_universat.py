@@ -498,3 +498,138 @@ def test_cls_preset_sets_resized_gsd_and_patch_per_dataset(
     assert preset.kwargs["patch_px"] == patch_px
     assert preset.kwargs["modality"] == modality
     assert preset.kwargs["input_res"] == input_res
+
+
+_AERIAL_NIR = [
+    BandSpec("aerial", n, n, mean=100.0, std=50.0, min=0, max=255, wavelength_um=w)
+    for n, w in [("red", 0.66), ("green", 0.55), ("blue", 0.48), ("nir", 0.83)]
+]
+_ELEVATION = BandSpec("elevation", "elevation", "elevation", mean=17.8, std=30.3, min=0, max=255)
+_HEIGHT_MAP = {"aerial": "aerialflair", "elevation": "dem"}
+
+
+def _recording_encoder(seen: dict[str, Any]) -> Any:
+    class _Encoder(torch.nn.Module):
+        def encode(
+            self, images: dict[str, torch.Tensor], **kwargs: object
+        ) -> tuple[torch.Tensor, None]:
+            seen["images"] = images
+            seen["kwargs"] = kwargs
+            return torch.zeros(1, 2, 3), None
+
+    return _Encoder()
+
+
+def _height_model(
+    monkeypatch: pytest.MonkeyPatch, seen: dict[str, Any], *, with_height: bool
+) -> UniverSatBenchModel:
+    monkeypatch.setattr(torch.hub, "load", lambda *_a, **_k: _recording_encoder(seen))
+    bands = [*_AERIAL_NIR, _ELEVATION] if with_height else _AERIAL_NIR
+    extra = (
+        {"modality_map": _HEIGHT_MAP, "height_scale": 0.02}
+        if with_height
+        else {"modality": "aerialflair"}
+    )
+    return UniverSatBenchModel(
+        bands,
+        input_res=0.2,
+        patch_px=16,
+        subpatch={"aerialflair": 8, "dem": 8} if with_height else {"aerialflair": 8},
+        **extra,
+    )
+
+
+def test_height_group_uses_dem_modality_and_code() -> None:
+    groups = {
+        g["modality"]: g
+        for g in _build_sensor_groups([*_AERIAL_NIR, _ELEVATION], modality_map=_HEIGHT_MAP)
+    }
+    assert set(groups) == {"aerialflair", "dem"}
+    assert groups["aerialflair"]["indices"] == [0, 1, 2, 3]
+    assert groups["dem"]["indices"] == [4]
+    assert groups["dem"]["wavelengths"] == ["nDEM"]
+    assert (groups["dem"]["input_res"], groups["dem"]["subpatch"]) == (0.2, 10)
+
+
+def test_wavelengths_mapping_overrides_one_modality() -> None:
+    groups = {
+        g["modality"]: g
+        for g in _build_sensor_groups(
+            [*_AERIAL_NIR, _ELEVATION], modality_map=_HEIGHT_MAP, wavelengths={"dem": ["DSM"]}
+        )
+    }
+    assert groups["dem"]["wavelengths"] == ["DSM"]
+    assert groups["aerialflair"]["wavelengths"] == [0.66, 0.55, 0.48, 0.83]
+    with pytest.raises(ValueError, match="not in the input"):
+        _build_sensor_groups(_AERIAL_NIR, wavelengths={"dem": ["nDEM"]})
+    with pytest.raises(ValueError, match="Unknown UniverSat channel codes"):
+        _build_sensor_groups(
+            [*_AERIAL_NIR, _ELEVATION], modality_map=_HEIGHT_MAP, wavelengths={"dem": ["XX"]}
+        )
+
+
+def test_modality_with_several_sensors_needs_a_map_entry() -> None:
+    bands = [*_AERIAL_NIR, _ELEVATION]
+    with pytest.raises(ValueError, match="modality_map"):
+        _build_sensor_groups(bands, modality="aerialflair")
+    with pytest.raises(ValueError, match="modality_map"):
+        _build_sensor_groups(bands, modality="aerialflair", modality_map={"elevation": "dem"})
+    with pytest.raises(ValueError, match="not in the input"):
+        _build_sensor_groups(_AERIAL_NIR, modality_map={"elevation": "dem"})
+    groups = _build_sensor_groups(bands, modality="aerialflair", modality_map=_HEIGHT_MAP)
+    assert [g["modality"] for g in groups] == ["aerialflair", "dem"]
+
+
+def test_height_band_without_a_height_code_is_rejected() -> None:
+    odd = BandSpec("elevation", "slope", "slope", mean=0, std=1, min=0, max=1)
+    with pytest.raises(ValueError, match="height code"):
+        _build_sensor_groups([odd], modality_map={"elevation": "dem"})
+
+
+def test_unmapped_dem_sensor_is_rejected() -> None:
+    kuro_dem = BandSpec("dem", "dem", "dem", mean=0, std=1, min=0, max=1)
+    with pytest.raises(ValueError, match="No UniverSat modality mapping"):
+        _build_sensor_groups([kuro_dem])
+
+
+def test_aerial_group_is_identical_with_and_without_height(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plain: dict[str, Any] = {}
+    stacked: dict[str, Any] = {}
+    _height_model(monkeypatch, plain, with_height=False)(torch.rand(1, 4, 32, 32))
+    _height_model(monkeypatch, stacked, with_height=True)(torch.rand(1, 5, 32, 32))
+    kw_plain, kw_stacked = plain["kwargs"], stacked["kwargs"]
+    assert set(plain["images"]) == {"aerialflair"}
+    assert set(stacked["images"]) == {"aerialflair", "dem"}
+    assert kw_plain["wavelengths"] == {"aerialflair": [0.66, 0.55, 0.48, 0.83]}
+    assert kw_stacked["wavelengths"] == {"aerialflair": [0.66, 0.55, 0.48, 0.83], "dem": ["nDEM"]}
+    for key in ("wavelengths", "input_res", "subpatches"):
+        assert kw_stacked[key]["aerialflair"] == kw_plain[key]["aerialflair"]
+    assert kw_plain["subpatches"] == {"aerialflair": 8}
+    assert kw_stacked["subpatches"] == {"aerialflair": 8, "dem": 8}
+    assert kw_stacked["input_res"] == {"aerialflair": 0.2, "dem": 0.2}
+    for key in ("patch_size", "output_grid"):
+        assert kw_stacked[key] == kw_plain[key]
+
+
+def test_height_channel_is_scaled_and_optical_channels_are_zscored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, Any] = {}
+    model = _height_model(monkeypatch, seen, with_height=True)
+    raw = torch.rand(2, 5, 32, 32) * 255
+    model(raw)
+    torch.testing.assert_close(seen["images"]["dem"], raw[:, 4:5] * 0.02)
+    torch.testing.assert_close(seen["images"]["aerialflair"], (raw[:, :4] - 100.0) / 50.0)
+
+
+def test_height_scale_is_required_exactly_when_a_height_channel_is_selected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch.hub, "load", lambda *_a, **_k: torch.nn.Identity())
+    bands = [*_AERIAL_NIR, _ELEVATION]
+    with pytest.raises(ValueError, match="height_scale is required"):
+        UniverSatBenchModel(bands, modality_map=_HEIGHT_MAP)
+    with pytest.raises(ValueError, match="rejected without"):
+        UniverSatBenchModel(_AERIAL_NIR, height_scale=0.02)
